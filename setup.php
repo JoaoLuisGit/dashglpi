@@ -17,7 +17,7 @@ function plugin_version_dashglpi()
     return [
         'name'         => 'Dashboard GLPI Pro',
         'version'      => PLUGIN_DASHGLPI_VERSION,
-        'author'       => 'Diogo Berlanda, João Luiz',
+        'author'       => 'Diogo Berlanda, João Luis',
         'license'      => 'GPLv3+',
         'homepage'     => 'https://github.com/diberlanda95/dashglpi',
         'requirements' => [
