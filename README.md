@@ -3,7 +3,7 @@
 Dashboard avançado e independente para visualização de dados do GLPI, com interface glassmorphism, modo escuro/claro, modo TV e tema cyberpunk para inventário de ativos.
 
 **Autor original:** Diogo Berlanda — https://github.com/diberlanda95/dashglpi
-**Modificações:** João Luiz (fork)
+**Modificações:** João Luis (fork)
 **Licença:** GPLv3+ (ver `LICENSE`)
 **Compatibilidade:** GLPI 11.0.x
 
