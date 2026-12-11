@@ -1268,44 +1268,6 @@ body.menu-closed .floating-menu-btn {
     color: var(--text-muted);
 }
 
-/* ==================== EDIT MODE ==================== */
-.edit-mode-indicator {
-    position: fixed;
-    bottom: 20px;
-    right: 20px;
-    background: var(--primary);
-    color: white;
-    padding: 12px 24px;
-    border-radius: 16px;
-    font-size: 0.85rem;
-    font-weight: 700;
-    z-index: 9998;
-    display: none;
-    align-items: center;
-    gap: 12px;
-    box-shadow: 0 8px 24px var(--primary-glow);
-}
-
-.edit-mode-indicator.show {
-    display: flex;
-}
-
-.edit-mode-btn {
-    background: rgba(255, 255, 255, 0.2);
-    border: none;
-    color: white;
-    padding: 6px 12px;
-    border-radius: 8px;
-    cursor: pointer;
-    font-size: 0.75rem;
-    font-weight: 600;
-    transition: all 0.2s;
-}
-
-.edit-mode-btn:hover {
-    background: rgba(255, 255, 255, 0.3);
-}
-
 /* ==================== SKELETON LOADING ==================== */
 .skeleton {
     background: linear-gradient(90deg, var(--glass-border) 25%, var(--glass-bg-hover) 50%, var(--glass-border) 75%);

@@ -5,36 +5,36 @@
  */
 
 /**
- * Instalação do plugin
- * Não precisa criar tabelas — o dashboard usa dados nativos do GLPI
+ * Instalação/atualização — cria o direito de perfil "plugin_dashglpi_dashboard"
  */
 function plugin_dashglpi_install()
 {
+    PluginDashglpiProfile::install();
     return true;
 }
 
-/**
- * Desinstalação do plugin
- */
 function plugin_dashglpi_uninstall()
 {
+    PluginDashglpiProfile::uninstall();
     return true;
 }
 
 /**
- * Adiciona o Dashboard no menu de navegação do GLPI
+ * Adiciona o Dashboard em Assistência, apenas para quem tem acesso
  */
 function plugin_dashglpi_redefine_menus($menus)
 {
     global $CFG_GLPI;
 
-    if (Session::getLoginUserID()) {
-        $menus['helpdesk']['content']['dashglpi'] = [
-            'title' => __('Dashboard Pro', 'dashglpi'),
-            'page'  => $CFG_GLPI['root_doc'] . '/plugins/dashglpi/front/dashboard.php',
-            'icon'  => 'ti ti-chart-dots',
-        ];
+    if (!PluginDashglpiAccess::canView()) {
+        return $menus;
     }
+
+    $menus['helpdesk']['content']['dashglpi'] = [
+        'title' => __('Dashboard TI', 'dashglpi'),
+        'page'  => $CFG_GLPI['root_doc'] . '/plugins/dashglpi/front/dashboard.php',
+        'icon'  => 'ti ti-chart-dots',
+    ];
 
     return $menus;
 }

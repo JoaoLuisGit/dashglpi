@@ -1,473 +1,653 @@
 <?php
 
 use Glpi\DBAL\QueryExpression;
-use Glpi\DBAL\QueryFunction;
+use Glpi\DBAL\QuerySubQuery;
 
 /**
- * Plugin DashGLPI - Classe de queries do dashboard
+ * Plugin DashGLPI - Camada de dados do dashboard
  *
- * Todas as queries usam $DB->request() com array de critérios (GLPI 11 obrigatório).
- * Queries complexas usam QueryExpression, QueryFunction e QuerySubQuery.
+ * Única fonte de dados do plugin (o ajax/dashboard.php só roteia).
+ * - Agregações feitas no banco (COUNT/AVG/GROUP BY), sem varrer tabelas em PHP.
+ * - Todas as consultas respeitam as entidades ativas do usuário.
  */
 class PluginDashglpiDashboard
 {
-    /**
-     * Retorna dados dos cards KPI + gráficos
-     */
+    // Status de Ticket (CommonITILObject)
+    private const ST_NEW     = 1;
+    private const ST_WAITING = 4;
+    private const ST_DONE    = [5, 6];       // Solucionado, Fechado
+    private const ST_OFF_SLA = [4, 5, 6];    // Pendente não corre SLA; finalizados não contam
+
+    private const ACTOR_TECH = 2;            // glpi_tickets_users.type = atribuído
+
+    private const SLA_WARNING_SEC = 3600;    // "Atenção": vence em até 1h
+
+    private const TICKETS_LIMIT = 200;
+    private const ASSETS_LIMIT  = 120;
+    private const TOP_CATEGORIES = 6;
+
+    private const STATUS_LABELS = [
+        1 => 'Novo',
+        2 => 'Em processamento (atribuído)',
+        3 => 'Em processamento (planeado)',
+        4 => 'Pendente',
+        5 => 'Solucionado',
+        6 => 'Fechado',
+    ];
+
+    // =====================================================================
+    // KPIs + gráficos  (action=dashboard_data)
+    // =====================================================================
+
     public static function getDashboardData(): array
     {
-        global $DB;
+        $now       = date('Y-m-d H:i:s');
+        $warnLimit = date('Y-m-d H:i:s', time() + self::SLA_WARNING_SEC);
+        $inSla     = ['NOT' => ['glpi_tickets.status' => self::ST_OFF_SLA]];
 
-        $entityCriteria = getEntitiesRestrictCriteria('glpi_tickets');
-
-        // --- Cards KPI ---
-        $total       = self::countTickets($DB, $entityCriteria, []);
-        $abertos     = self::countTickets($DB, $entityCriteria, ['status' => 1]);
-        $andamento   = self::countTickets($DB, $entityCriteria, ['status' => [2, 3]]);
-        $pendentes   = self::countTickets($DB, $entityCriteria, ['status' => 4]);
-        $finalizados = self::countTickets($DB, $entityCriteria, ['status' => [5, 6]]);
-
-        // SLA vencido: não finalizados com time_to_resolve no passado
-        $slaVencido = self::countTickets($DB, $entityCriteria, [
-            'NOT' => ['status' => [5, 6]],
-            ['NOT' => ['time_to_resolve' => null]],
-            new QueryExpression('`glpi_tickets`.`time_to_resolve` < NOW()'),
+        $total       = self::countTickets([]);
+        $finalizados = self::countTickets(['glpi_tickets.status' => self::ST_DONE]);
+        $pendentes   = self::countTickets(['glpi_tickets.status' => self::ST_WAITING]);
+        $andamento   = self::countTickets([
+            'NOT' => ['glpi_tickets.status' => array_merge([self::ST_NEW], self::ST_OFF_SLA)],
         ]);
 
-        $taxa = ($total > 0) ? round(($finalizados / $total) * 100) : 0;
-
-        // Tempo médio de resolução (últimos 30 dias)
-        $tempoMedioHoras = 0;
-        $result = $DB->request([
-            'SELECT' => [
-                QueryFunction::avg(
-                    QueryFunction::timestampdiff('SECOND', 'glpi_tickets.date', 'glpi_tickets.solvedate'),
-                    'avg_sec'
-                ),
-            ],
-            'FROM'  => 'glpi_tickets',
-            'WHERE' => array_merge([
-                'status'     => [5, 6],
-                'is_deleted' => 0,
-                new QueryExpression('`glpi_tickets`.`solvedate` >= DATE(NOW()) - INTERVAL 30 DAY'),
-            ], $entityCriteria),
+        $slaExpired = self::countTickets([
+            $inSla,
+            ['glpi_tickets.time_to_resolve' => ['<=', $now]],
         ]);
-        $row = $result->current();
-        if (!empty($row['avg_sec'])) {
-            $tempoMedioHours = round($row['avg_sec'] / 3600);
-            $tempoMedioHoras = $tempoMedioHours;
-        }
-
-        // Reabertos (heurística: não finalizados, criados há >3 dias, modificados recentemente)
-        $reabertos = self::countTickets($DB, $entityCriteria, [
-            'NOT' => ['status' => [5, 6]],
-            new QueryExpression('`glpi_tickets`.`date` < DATE(NOW()) - INTERVAL 3 DAY'),
-            new QueryExpression('`glpi_tickets`.`date_mod` >= DATE(NOW()) - INTERVAL 1 DAY'),
+        $slaWarning = self::countTickets([
+            $inSla,
+            ['glpi_tickets.time_to_resolve' => ['>', $now]],
+            ['glpi_tickets.time_to_resolve' => ['<=', $warnLimit]],
+        ]);
+        $novosNoPrazo = self::countTickets([
+            'glpi_tickets.status' => self::ST_NEW,
+            'OR' => [
+                ['glpi_tickets.time_to_resolve' => null],
+                ['glpi_tickets.time_to_resolve' => ['>', $warnLimit]],
+            ],
+        ]);
+        $reabertos = self::countTickets([
+            $inSla,
+            ['glpi_tickets.id' => self::reopenedTicketsSubQuery()],
         ]);
 
-        // --- Gráficos ---
-
-        // Fluxo de criação (últimos 30 dias)
-        $trendData = [];
-        $iterator = $DB->request([
-            'SELECT' => [
-                QueryFunction::dateFormat('glpi_tickets.date', '%d/%m', 'dia'),
-                QueryFunction::count('glpi_tickets.id', false, 'total'),
-            ],
-            'FROM'  => 'glpi_tickets',
-            'WHERE' => array_merge([
-                'is_deleted' => 0,
-                new QueryExpression('`glpi_tickets`.`date` >= DATE(NOW()) - INTERVAL 30 DAY'),
-            ], $entityCriteria),
-            'GROUPBY' => [
-                new QueryExpression('DATE(`glpi_tickets`.`date`)'),
-            ],
-            'ORDER' => [new QueryExpression('DATE(`glpi_tickets`.`date`) ASC')],
-        ]);
-        foreach ($iterator as $row) {
-            $trendData[] = ['dia' => $row['dia'], 'total' => (int) $row['total']];
-        }
-
-        // Top 5 categorias
-        $catData = [];
-        $catEntityCriteria = getEntitiesRestrictCriteria('t');
-        $iterator = $DB->request([
-            'SELECT' => [
-                'c.completename AS nome',
-                QueryFunction::count('t.id', false, 'total'),
-            ],
-            'FROM'   => 'glpi_tickets AS t',
-            'JOIN'   => [
-                'glpi_itilcategories AS c' => [
-                    'ON' => [
-                        'c' => 'id',
-                        't' => 'itilcategories_id',
-                    ],
-                ],
-            ],
-            'WHERE'  => array_merge([
-                't.is_deleted' => 0,
-            ], $catEntityCriteria),
-            'GROUPBY' => ['c.id', 'c.completename'],
-            'ORDER'   => ['total DESC'],
-            'LIMIT'   => 5,
-        ]);
-        foreach ($iterator as $row) {
-            $catData[] = ['nome' => $row['nome'], 'total' => (int) $row['total']];
-        }
-
-        // Abertos por mês (últimos 6 meses)
-        $openedData = [];
-        $iterator = $DB->request([
-            'SELECT' => [
-                QueryFunction::dateFormat('glpi_tickets.date', '%Y-%m', 'mes_ano'),
-                QueryFunction::count('glpi_tickets.id', false, 'total'),
-            ],
-            'FROM'  => 'glpi_tickets',
-            'WHERE' => array_merge([
-                'is_deleted' => 0,
-                new QueryExpression("`glpi_tickets`.`date` >= DATE_FORMAT(NOW() - INTERVAL 5 MONTH, '%Y-%m-01')"),
-            ], $entityCriteria),
-            'GROUPBY' => [new QueryExpression("DATE_FORMAT(`glpi_tickets`.`date`, '%Y-%m')")],
-            'ORDER'   => ['mes_ano ASC'],
-        ]);
-        foreach ($iterator as $row) {
-            $openedData[] = ['mes_ano' => $row['mes_ano'], 'total' => (int) $row['total']];
-        }
-
-        // Solucionados por mês (últimos 6 meses)
-        $solvedData = [];
-        $iterator = $DB->request([
-            'SELECT' => [
-                QueryFunction::dateFormat('glpi_tickets.solvedate', '%Y-%m', 'mes_ano'),
-                QueryFunction::count('glpi_tickets.id', false, 'total'),
-            ],
-            'FROM'  => 'glpi_tickets',
-            'WHERE' => array_merge([
-                'status'     => [5, 6],
-                'is_deleted' => 0,
-                new QueryExpression("`glpi_tickets`.`solvedate` >= DATE_FORMAT(NOW() - INTERVAL 5 MONTH, '%Y-%m-01')"),
-            ], $entityCriteria),
-            'GROUPBY' => [new QueryExpression("DATE_FORMAT(`glpi_tickets`.`solvedate`, '%Y-%m')")],
-            'ORDER'   => ['mes_ano ASC'],
-        ]);
-        foreach ($iterator as $row) {
-            $solvedData[] = ['mes_ano' => $row['mes_ano'], 'total' => (int) $row['total']];
-        }
+        $taxa = $total > 0 ? (int) round(($finalizados / $total) * 100) : 0;
 
         return [
             'cards_top' => [
-                'total'       => (int) $total,
-                'andamento'   => (int) $andamento,
-                'taxa'        => $taxa,
-                'sla'         => (int) $slaVencido,
-                'tempo_medio' => $tempoMedioHoras,
-                'reabertos'   => (int) $reabertos,
+                'total'          => $total,
+                'novos_no_prazo' => $novosNoPrazo,
+                'sla_warning'    => $slaWarning,
+                'sla'            => $slaExpired,
+                'pendentes'      => $pendentes,
+                'reabertos'      => $reabertos,
             ],
             'cards_bottom' => [
-                'abertos'     => (int) $abertos,
-                'atribuidos'  => (int) $andamento,
-                'pendentes'   => (int) $pendentes,
-                'finalizados' => (int) $finalizados,
+                'andamento'   => $andamento,
+                'com_tecnico' => self::countActiveWithTechnician(),
+                'tempo_medio' => self::avgResolutionHours(),
+                'taxa'        => $taxa,
+                'finalizados' => $finalizados,
             ],
             'charts' => [
-                'trend_line'     => $trendData,
-                'cat_bar'        => $catData,
-                'monthly_opened' => $openedData,
-                'monthly_solved' => $solvedData,
+                'trend_line'     => self::trendLast30Days(),
+                'cat_bar'        => self::topCategories(),
+                'monthly_opened' => self::monthlySeries('date', false),
+                'monthly_solved' => self::monthlySeries('solvedate', true),
             ],
         ];
     }
 
-    /**
-     * Retorna ranking de técnicos do mês
-     */
+    // =====================================================================
+    // Lista de chamados  (action=tickets_list) — tabelas + Monitor SLA
+    // =====================================================================
+
+    public static function getTicketsRows(): array
+    {
+        global $DB;
+
+        $iterator = $DB->request([
+            'SELECT' => [
+                'glpi_tickets.id',
+                'glpi_tickets.name',
+                'glpi_tickets.status',
+                'glpi_tickets.date',
+                'glpi_tickets.solvedate',
+                'glpi_tickets.time_to_resolve',
+                'glpi_tickets.time_to_own',
+                'glpi_itilcategories.name AS category',
+            ],
+            'FROM'      => 'glpi_tickets',
+            'LEFT JOIN' => [
+                'glpi_itilcategories' => [
+                    'ON' => ['glpi_itilcategories' => 'id', 'glpi_tickets' => 'itilcategories_id'],
+                ],
+            ],
+            'WHERE' => self::ticketWhere([]),
+            'ORDER' => ['glpi_tickets.date DESC', 'glpi_tickets.id DESC'],
+            'LIMIT' => self::TICKETS_LIMIT,
+        ]);
+
+        $raw = [];
+        foreach ($iterator as $row) {
+            $raw[(int) $row['id']] = $row;
+        }
+        if (empty($raw)) {
+            return [];
+        }
+
+        $techByTicket = self::firstTechnicianByTicket(array_keys($raw));
+        $nowTs = time();
+        $rows  = [];
+
+        foreach ($raw as $id => $t) {
+            $status     = (int) $t['status'];
+            $deadlineTs = self::toTs($t['time_to_resolve'] ?? null) ?: self::toTs($t['time_to_own'] ?? null);
+            $createdTs  = self::toTs($t['date'] ?? null);
+            $title      = (string) ($t['name'] ?? '') !== '' ? (string) $t['name'] : 'Sem título';
+
+            $rows[] = [
+                'id'                   => $id,
+                'ticket'               => '#' . $id,
+                'name'                 => $title,
+                'title'                => $title,
+                'status'               => $status,
+                'table_status_text'    => self::STATUS_LABELS[$status] ?? 'Outro',
+                'category'             => (string) ($t['category'] ?? '') ?: 'Sem categoria',
+                'user_name'            => $techByTicket[$id] ?? '-',
+                'date'                 => $createdTs > 0 ? date('d/m/Y H:i', $createdTs) : '',
+                'raw_date'             => (string) ($t['date'] ?? ''),
+                'solvedate'            => (string) ($t['solvedate'] ?? ''),
+                'deadline'             => $deadlineTs > 0 ? $deadlineTs * 1000 : 0,
+                'sla_level'            => self::slaLevel($status, $deadlineTs, $nowTs),
+                'paused_remaining_sec' => ($status === self::ST_WAITING && $deadlineTs > $nowTs) ? $deadlineTs - $nowTs : 0,
+            ];
+        }
+
+        return $rows;
+    }
+
+    // =====================================================================
+    // Ranking de técnicos  (action=ranking_list)
+    // Pontos: 10 por chamado finalizado + 2 por chamado ativo
+    // =====================================================================
+
     public static function getRanking(): array
     {
         global $DB;
 
-        $entityCriteria = getEntitiesRestrictCriteria('t');
+        $done = implode(',', self::ST_DONE);
 
         $iterator = $DB->request([
             'SELECT' => [
-                new QueryExpression("TRIM(CONCAT(IFNULL(`u`.`firstname`, `u`.`name`), ' ', IFNULL(`u`.`realname`, ''))) AS `name`"),
-                new QueryExpression("UPPER(CONCAT(LEFT(IFNULL(`u`.`firstname`, `u`.`name`), 1), LEFT(IFNULL(`u`.`realname`, ''), 1))) AS `avatar`"),
-                QueryFunction::count('t.id', false, 'tickets'),
-                new QueryExpression('COUNT(`t`.`id`) * 10 AS `points`'),
+                'tu.users_id',
+                'u.name',
+                'u.firstname',
+                'u.realname',
+                new QueryExpression('COUNT(DISTINCT `t`.`id`) AS `total`'),
+                new QueryExpression("COUNT(DISTINCT CASE WHEN `t`.`status` IN ($done) THEN `t`.`id` END) AS `resolved`"),
             ],
-            'FROM'  => 'glpi_tickets AS t',
+            'FROM'       => 'glpi_tickets_users AS tu',
             'INNER JOIN' => [
-                'glpi_tickets_users AS tu' => [
-                    'ON' => [
-                        'tu' => 'tickets_id',
-                        't'  => 'id',
-                    ],
-                ],
-                'glpi_users AS u' => [
-                    'ON' => [
-                        'u'  => 'id',
-                        'tu' => 'users_id',
-                    ],
-                ],
+                'glpi_tickets AS t' => ['ON' => ['t' => 'id', 'tu' => 'tickets_id']],
+                'glpi_users AS u'   => ['ON' => ['u' => 'id', 'tu' => 'users_id']],
             ],
-            'WHERE' => array_merge([
-                'tu.type'      => 2,
-                't.status'     => [5, 6],
-                't.is_deleted' => 0,
-                ['NOT' => ['t.solvedate' => null]],
-                new QueryExpression('MONTH(`t`.`solvedate`) = MONTH(CURRENT_DATE())'),
-                new QueryExpression('YEAR(`t`.`solvedate`) = YEAR(CURRENT_DATE())'),
-            ], $entityCriteria),
-            'GROUPBY' => ['u.id', 'u.firstname', 'u.name', 'u.realname'],
-            'ORDER'   => ['points DESC'],
-            'LIMIT'   => 20,
+            'WHERE' => array_merge(
+                ['tu.type' => self::ACTOR_TECH, 't.is_deleted' => 0],
+                getEntitiesRestrictCriteria('t')
+            ),
+            'GROUPBY' => ['tu.users_id', 'u.name', 'u.firstname', 'u.realname'],
         ]);
 
-        $colors = ['#3b82f6', '#a855f7', '#22c55e', '#f59e0b', '#06b6d4'];
         $ranking = [];
+        foreach ($iterator as $row) {
+            $resolved = (int) $row['resolved'];
+            $total    = (int) $row['total'];
+            $active   = $total - $resolved;
+            $uid      = (int) $row['users_id'];
 
-        foreach ($iterator as $key => $row) {
-            $item = [
-                'name'    => $row['name'],
-                'avatar'  => !empty($row['avatar']) ? $row['avatar'] : 'T',
-                'tickets' => (int) $row['tickets'],
-                'points'  => (int) $row['points'],
-                'color'   => $colors[$key % count($colors)],
+            $ranking[] = [
+                'user_id'  => $uid,
+                'name'     => self::userDisplayName($row) ?: ('Técnico #' . $uid),
+                'resolved' => $resolved,
+                'active'   => $active,
+                'total'    => $total,
+                'points'   => ($resolved * 10) + ($active * 2),
             ];
-            $ranking[] = $item;
         }
+
+        usort($ranking, static fn (array $a, array $b): int =>
+            [$b['points'], $b['resolved']] <=> [$a['points'], $a['resolved']]);
 
         return $ranking;
     }
 
-    /**
-     * Retorna lista de tickets ativos
-     */
-    public static function getTicketsList(): array
-    {
-        global $DB;
+    // =====================================================================
+    // Inventário de computadores  (action=assets_list)
+    // 1 query principal + 5 queries bulk (WHERE IN), independente do volume
+    // =====================================================================
 
-        $entityCriteria = getEntitiesRestrictCriteria('t');
-
-        $iterator = $DB->request([
-            'SELECT' => [
-                't.id', 't.name', 't.status', 't.date', 't.priority',
-                new QueryExpression("IFNULL(`c`.`completename`, 'Sem Categoria') AS `category`"),
-                new QueryExpression("IFNULL(`u`.`name`, 'N/A') AS `user_name`"),
-            ],
-            'FROM' => 'glpi_tickets AS t',
-            'LEFT JOIN' => [
-                'glpi_itilcategories AS c' => [
-                    'ON' => [
-                        'c' => 'id',
-                        't' => 'itilcategories_id',
-                    ],
-                ],
-                'glpi_users AS u' => [
-                    'ON' => [
-                        'u' => 'id',
-                        't' => 'users_id_recipient',
-                    ],
-                ],
-            ],
-            'WHERE' => array_merge([
-                't.status'     => [1, 2, 3, 4],
-                't.is_deleted' => 0,
-            ], $entityCriteria),
-            'ORDER' => ['t.priority DESC', 't.date DESC'],
-            'LIMIT' => 100,
-        ]);
-
-        $tickets = [];
-        foreach ($iterator as $row) {
-            $tickets[] = $row;
-        }
-
-        return $tickets;
-    }
-
-    /**
-     * Retorna lista de computadores/ativos
-     */
     public static function getAssetsList(): array
     {
         global $DB;
 
-        $entityCriteria = getEntitiesRestrictCriteria('c');
-
         $iterator = $DB->request([
             'SELECT' => [
-                'c.id', 'c.name', 'c.serial',
+                'c.id',
+                'c.name',
+                'c.serial',
                 'loc.completename AS location',
                 'cm.name AS model',
-                'man.name AS manufacturer',
-                'st.completename AS status',
+                'st.name AS status',
             ],
-            'FROM' => 'glpi_computers AS c',
+            'FROM'      => 'glpi_computers AS c',
             'LEFT JOIN' => [
-                'glpi_locations AS loc' => [
-                    'ON' => [
-                        'loc' => 'id',
-                        'c'   => 'locations_id',
-                    ],
-                ],
-                'glpi_computermodels AS cm' => [
-                    'ON' => [
-                        'cm' => 'id',
-                        'c'  => 'computermodels_id',
-                    ],
-                ],
-                'glpi_manufacturers AS man' => [
-                    'ON' => [
-                        'man' => 'id',
-                        'c'   => 'manufacturers_id',
-                    ],
-                ],
-                'glpi_states AS st' => [
-                    'ON' => [
-                        'st' => 'id',
-                        'c'  => 'states_id',
-                    ],
-                ],
+                'glpi_locations AS loc'     => ['ON' => ['loc' => 'id', 'c' => 'locations_id']],
+                'glpi_computermodels AS cm' => ['ON' => ['cm' => 'id', 'c' => 'computermodels_id']],
+                'glpi_states AS st'         => ['ON' => ['st' => 'id', 'c' => 'states_id']],
             ],
-            'WHERE' => array_merge([
-                'c.is_deleted'  => 0,
-                'c.is_template' => 0,
-            ], $entityCriteria),
+            'WHERE' => array_merge(
+                ['c.is_deleted' => 0, 'c.is_template' => 0],
+                getEntitiesRestrictCriteria('c')
+            ),
             'ORDER' => ['c.name ASC'],
-            'LIMIT' => 100,
+            'LIMIT' => self::ASSETS_LIMIT,
         ]);
 
-        // Coletar IDs e dados base
         $assets = [];
-        $ids    = [];
         foreach ($iterator as $row) {
-            $ids[]                    = (int) $row['id'];
             $assets[(int) $row['id']] = $row;
         }
-
-        if (empty($ids)) {
+        if (empty($assets)) {
             return [];
         }
 
-        // Bulk: OS
-        $osMap      = [];
-        $osIterator = $DB->request([
-            'SELECT'    => ['ios.items_id', 'os.name'],
-            'FROM'      => 'glpi_items_operatingsystems AS ios',
-            'LEFT JOIN' => [
-                'glpi_operatingsystems AS os' => [
-                    'ON' => ['os' => 'id', 'ios' => 'operatingsystems_id'],
-                ],
-            ],
-            'WHERE' => [
-                'ios.items_id'   => $ids,
-                'ios.itemtype'   => 'Computer',
-                'ios.is_deleted' => 0,
+        $ids  = array_keys($assets);
+        $os   = self::assetsOs($ids);
+        $cpu  = self::assetsCpu($ids);
+        $ram  = self::assetsRam($ids);
+        $disk = self::assetsDisk($ids);
+
+        $result = [];
+        foreach ($assets as $id => $a) {
+            $result[] = [
+                'id'         => $id,
+                'name'       => (string) ($a['name'] ?? '') ?: 'Sem nome',
+                'model'      => (string) ($a['model'] ?? '') ?: 'Computador',
+                'status'     => (string) ($a['status'] ?? '') ?: 'Online',
+                'location'   => (string) ($a['location'] ?? '') ?: 'Sem localização',
+                'os_name'    => $os[$id] ?? 'Não informado',
+                'cpu'        => $cpu[$id] ?? 'Processador',
+                'ram_total'  => $ram[$id] ?? 0,
+                'disk_total' => $disk[$id]['total'] ?? 0,
+                'disk_free'  => $disk[$id]['free'] ?? 0,
+                'serial'     => (string) ($a['serial'] ?? '') ?: 'N/A',
+            ];
+        }
+
+        return $result;
+    }
+
+    // =====================================================================
+    // Helpers — tickets
+    // =====================================================================
+
+    /** WHERE base: não excluído + entidades ativas + condições extras */
+    private static function ticketWhere(array $extra): array
+    {
+        return array_merge(
+            ['glpi_tickets.is_deleted' => 0],
+            $extra,
+            getEntitiesRestrictCriteria('glpi_tickets')
+        );
+    }
+
+    private static function countTickets(array $extra): int
+    {
+        global $DB;
+
+        $row = $DB->request([
+            'COUNT' => 'cpt',
+            'FROM'  => 'glpi_tickets',
+            'WHERE' => self::ticketWhere($extra),
+        ])->current();
+
+        return (int) ($row['cpt'] ?? 0);
+    }
+
+    /** Chamados que já saíram de Solucionado/Fechado para outro status (histórico) */
+    private static function reopenedTicketsSubQuery(): QuerySubQuery
+    {
+        $done = array_map('strval', self::ST_DONE);
+
+        return new QuerySubQuery([
+            'SELECT'   => 'items_id',
+            'DISTINCT' => true,
+            'FROM'     => 'glpi_logs',
+            'WHERE'    => [
+                'itemtype'         => 'Ticket',
+                'id_search_option' => 12, // status
+                'old_value'        => $done,
+                'NOT'              => ['new_value' => $done],
             ],
         ]);
-        foreach ($osIterator as $row) {
-            $itemId = (int) $row['items_id'];
-            if (!empty($row['name'])) {
-                $osMap[$itemId][] = $row['name'];
+    }
+
+    /** Ativos (não finalizados, inclui Pendente) com ao menos um técnico atribuído */
+    private static function countActiveWithTechnician(): int
+    {
+        global $DB;
+
+        $row = $DB->request([
+            'SELECT'     => [new QueryExpression('COUNT(DISTINCT `glpi_tickets`.`id`) AS `cpt`')],
+            'FROM'       => 'glpi_tickets',
+            'INNER JOIN' => [
+                'glpi_tickets_users' => [
+                    'ON' => ['glpi_tickets_users' => 'tickets_id', 'glpi_tickets' => 'id'],
+                ],
+            ],
+            'WHERE' => self::ticketWhere([
+                'glpi_tickets_users.type' => self::ACTOR_TECH,
+                'NOT' => ['glpi_tickets.status' => self::ST_DONE],
+            ]),
+        ])->current();
+
+        return (int) ($row['cpt'] ?? 0);
+    }
+
+    /** Tempo médio (h) entre abertura e solução dos chamados finalizados */
+    private static function avgResolutionHours(): float
+    {
+        global $DB;
+
+        $row = $DB->request([
+            'SELECT' => [
+                new QueryExpression('AVG(TIMESTAMPDIFF(SECOND, `glpi_tickets`.`date`, `glpi_tickets`.`solvedate`)) AS `avg_sec`'),
+            ],
+            'FROM'  => 'glpi_tickets',
+            'WHERE' => self::ticketWhere([
+                'glpi_tickets.status' => self::ST_DONE,
+                'NOT' => ['glpi_tickets.solvedate' => null],
+                new QueryExpression('`glpi_tickets`.`solvedate` >= `glpi_tickets`.`date`'),
+            ]),
+        ])->current();
+
+        return round(((float) ($row['avg_sec'] ?? 0)) / 3600, 1);
+    }
+
+    /** Chamados criados por dia, últimos 30 dias (dias sem chamado = 0) */
+    private static function trendLast30Days(): array
+    {
+        global $DB;
+
+        $series = [];
+        for ($i = 29; $i >= 0; $i--) {
+            $ts = strtotime("today -{$i} days");
+            $series[date('Y-m-d', $ts)] = ['dia' => date('d/m', $ts), 'total' => 0];
+        }
+
+        $iterator = $DB->request([
+            'SELECT' => [
+                new QueryExpression('DATE(`glpi_tickets`.`date`) AS `day`'),
+                new QueryExpression('COUNT(*) AS `total`'),
+            ],
+            'FROM'    => 'glpi_tickets',
+            'WHERE'   => self::ticketWhere([
+                'glpi_tickets.date' => ['>=', array_key_first($series) . ' 00:00:00'],
+            ]),
+            'GROUPBY' => ['day'],
+        ]);
+
+        foreach ($iterator as $row) {
+            if (isset($series[$row['day']])) {
+                $series[$row['day']]['total'] = (int) $row['total'];
             }
         }
 
-        // Bulk: CPU
-        $cpuMap      = [];
-        $cpuIterator = $DB->request([
+        return array_values($series);
+    }
+
+    /** Contagem mensal dos últimos 6 meses por coluna de data (date|solvedate) */
+    private static function monthlySeries(string $column, bool $onlyDone): array
+    {
+        global $DB;
+
+        $series = [];
+        $firstOfMonth = strtotime(date('Y-m-01'));
+        for ($i = 5; $i >= 0; $i--) {
+            $ym = date('Y-m', strtotime("-{$i} months", $firstOfMonth));
+            $series[$ym] = ['mes_ano' => $ym, 'total' => 0];
+        }
+
+        $col   = "glpi_tickets.$column";
+        $extra = [$col => ['>=', array_key_first($series) . '-01 00:00:00']];
+        if ($onlyDone) {
+            $extra['glpi_tickets.status'] = self::ST_DONE;
+        }
+
+        $iterator = $DB->request([
+            'SELECT' => [
+                new QueryExpression("DATE_FORMAT(`glpi_tickets`.`$column`, '%Y-%m') AS `ym`"),
+                new QueryExpression('COUNT(*) AS `total`'),
+            ],
+            'FROM'    => 'glpi_tickets',
+            'WHERE'   => self::ticketWhere($extra),
+            'GROUPBY' => ['ym'],
+        ]);
+
+        foreach ($iterator as $row) {
+            if (isset($series[$row['ym']])) {
+                $series[$row['ym']]['total'] = (int) $row['total'];
+            }
+        }
+
+        return array_values($series);
+    }
+
+    private static function topCategories(): array
+    {
+        global $DB;
+
+        $iterator = $DB->request([
+            'SELECT' => [
+                'glpi_itilcategories.id',
+                'glpi_itilcategories.name',
+                new QueryExpression('COUNT(`glpi_tickets`.`id`) AS `total`'),
+            ],
+            'FROM'       => 'glpi_tickets',
+            'INNER JOIN' => [
+                'glpi_itilcategories' => [
+                    'ON' => ['glpi_itilcategories' => 'id', 'glpi_tickets' => 'itilcategories_id'],
+                ],
+            ],
+            'WHERE'   => self::ticketWhere([]),
+            'GROUPBY' => ['glpi_itilcategories.id', 'glpi_itilcategories.name'],
+            'ORDER'   => ['total DESC'],
+            'LIMIT'   => self::TOP_CATEGORIES,
+        ]);
+
+        $data = [];
+        foreach ($iterator as $row) {
+            $data[] = [
+                'nome'  => (string) ($row['name'] ?? '') ?: ('Categoria #' . $row['id']),
+                'total' => (int) $row['total'],
+            ];
+        }
+        return $data;
+    }
+
+    /** Primeiro técnico atribuído de cada chamado: [ticket_id => nome] */
+    private static function firstTechnicianByTicket(array $ticketIds): array
+    {
+        global $DB;
+
+        $iterator = $DB->request([
+            'SELECT'     => ['tu.tickets_id', 'u.name', 'u.firstname', 'u.realname'],
+            'FROM'       => 'glpi_tickets_users AS tu',
+            'INNER JOIN' => [
+                'glpi_users AS u' => ['ON' => ['u' => 'id', 'tu' => 'users_id']],
+            ],
+            'WHERE' => ['tu.tickets_id' => $ticketIds, 'tu.type' => self::ACTOR_TECH],
+            'ORDER' => ['tu.id ASC'],
+        ]);
+
+        $map = [];
+        foreach ($iterator as $row) {
+            $tid = (int) $row['tickets_id'];
+            if (!isset($map[$tid])) {
+                $map[$tid] = self::userDisplayName($row) ?: '-';
+            }
+        }
+        return $map;
+    }
+
+    private static function slaLevel(int $status, int $deadlineTs, int $nowTs): string
+    {
+        if ($status === self::ST_WAITING) {
+            return 'pending';
+        }
+        if (in_array($status, self::ST_DONE, true)) {
+            return 'closed';
+        }
+        if ($deadlineTs > 0) {
+            $remaining = $deadlineTs - $nowTs;
+            if ($remaining <= 0) {
+                return 'critical';
+            }
+            if ($remaining <= self::SLA_WARNING_SEC) {
+                return 'warning';
+            }
+        }
+        return 'ok';
+    }
+
+    // =====================================================================
+    // Helpers — ativos (bulk por lista de IDs)
+    // =====================================================================
+
+    /** [computer_id => nome do SO] (primeiro encontrado) */
+    private static function assetsOs(array $ids): array
+    {
+        global $DB;
+
+        $map = [];
+        foreach ($DB->request([
+            'SELECT'     => ['ios.items_id', 'os.name'],
+            'FROM'       => 'glpi_items_operatingsystems AS ios',
+            'INNER JOIN' => [
+                'glpi_operatingsystems AS os' => ['ON' => ['os' => 'id', 'ios' => 'operatingsystems_id']],
+            ],
+            'WHERE' => ['ios.items_id' => $ids, 'ios.itemtype' => 'Computer', 'ios.is_deleted' => 0],
+        ]) as $row) {
+            $map[(int) $row['items_id']] ??= (string) $row['name'];
+        }
+        return $map;
+    }
+
+    /** [computer_id => designação da CPU] (primeira encontrada) */
+    private static function assetsCpu(array $ids): array
+    {
+        global $DB;
+
+        $map = [];
+        foreach ($DB->request([
             'SELECT'     => ['idp.items_id', 'dp.designation'],
             'FROM'       => 'glpi_items_deviceprocessors AS idp',
             'INNER JOIN' => [
-                'glpi_deviceprocessors AS dp' => [
-                    'ON' => ['dp' => 'id', 'idp' => 'deviceprocessors_id'],
-                ],
+                'glpi_deviceprocessors AS dp' => ['ON' => ['dp' => 'id', 'idp' => 'deviceprocessors_id']],
             ],
-            'WHERE' => [
-                'idp.items_id' => $ids,
-                'idp.itemtype' => 'Computer',
-            ],
-        ]);
-        foreach ($cpuIterator as $row) {
-            $itemId = (int) $row['items_id'];
-            if (!isset($cpuMap[$itemId]) && !empty($row['designation'])) {
-                $cpuMap[$itemId] = $row['designation'];
+            'WHERE' => ['idp.items_id' => $ids, 'idp.itemtype' => 'Computer', 'idp.is_deleted' => 0],
+        ]) as $row) {
+            if ((string) $row['designation'] !== '') {
+                $map[(int) $row['items_id']] ??= (string) $row['designation'];
             }
         }
+        return $map;
+    }
 
-        // Bulk: RAM
-        $ramMap      = [];
-        $ramIterator = $DB->request([
-            'SELECT'  => [
-                'items_id',
-                QueryFunction::sum('size', false, 'total'),
-            ],
+    /** [computer_id => RAM total em MB] */
+    private static function assetsRam(array $ids): array
+    {
+        global $DB;
+
+        $map = [];
+        foreach ($DB->request([
+            'SELECT'  => ['items_id', new QueryExpression('SUM(`size`) AS `total`')],
             'FROM'    => 'glpi_items_devicememories',
-            'WHERE'   => [
-                'items_id'   => $ids,
-                'itemtype'   => 'Computer',
-                'is_deleted' => 0,
-            ],
+            'WHERE'   => ['items_id' => $ids, 'itemtype' => 'Computer', 'is_deleted' => 0],
             'GROUPBY' => ['items_id'],
-        ]);
-        foreach ($ramIterator as $row) {
-            $ramMap[(int) $row['items_id']] = (int) ($row['total'] ?? 0);
+        ]) as $row) {
+            $map[(int) $row['items_id']] = (int) $row['total'];
         }
+        return $map;
+    }
 
-        // Bulk: Disk
-        $diskMap      = [];
-        $diskIterator = $DB->request([
-            'SELECT'  => [
+    /**
+     * [computer_id => ['total' => MB, 'free' => MB]]
+     * Fonte: volumes (glpi_items_disks). Sem volume → capacidade dos HDs (livre = 0).
+     */
+    private static function assetsDisk(array $ids): array
+    {
+        global $DB;
+
+        $map = [];
+        foreach ($DB->request([
+            'SELECT' => [
                 'items_id',
-                QueryFunction::sum('totalsize', false, 'disk_total'),
-                QueryFunction::sum('freesize', false, 'disk_free'),
+                new QueryExpression('SUM(`totalsize`) AS `total`'),
+                new QueryExpression('SUM(LEAST(GREATEST(`freesize`, 0), `totalsize`)) AS `free`'),
             ],
             'FROM'    => 'glpi_items_disks',
             'WHERE'   => [
                 'items_id'   => $ids,
                 'itemtype'   => 'Computer',
                 'is_deleted' => 0,
+                'totalsize'  => ['>', 0],
             ],
             'GROUPBY' => ['items_id'],
-        ]);
-        foreach ($diskIterator as $row) {
-            $diskMap[(int) $row['items_id']] = [
-                'total' => (int) ($row['disk_total'] ?? 0),
-                'free'  => (int) ($row['disk_free'] ?? 0),
-            ];
+        ]) as $row) {
+            $map[(int) $row['items_id']] = ['total' => (float) $row['total'], 'free' => (float) $row['free']];
         }
 
-        // Montar resultado final
-        $result = [];
-        foreach ($assets as $id => $asset) {
-            $osNames             = $osMap[$id] ?? [];
-            $asset['os_name']    = implode(', ', array_unique($osNames));
-            $asset['cpu']        = $cpuMap[$id] ?? '';
-            $asset['ram_total']  = $ramMap[$id] ?? 0;
-            $asset['disk_total'] = $diskMap[$id]['total'] ?? 0;
-            $asset['disk_free']  = $diskMap[$id]['free'] ?? 0;
-            $result[] = $asset;
+        $missing = array_values(array_diff($ids, array_keys($map)));
+        if (!empty($missing)) {
+            foreach ($DB->request([
+                'SELECT'  => ['items_id', new QueryExpression('SUM(`capacity`) AS `total`')],
+                'FROM'    => 'glpi_items_deviceharddrives',
+                'WHERE'   => [
+                    'items_id'   => $missing,
+                    'itemtype'   => 'Computer',
+                    'is_deleted' => 0,
+                    'capacity'   => ['>', 0],
+                ],
+                'GROUPBY' => ['items_id'],
+            ]) as $row) {
+                $map[(int) $row['items_id']] = ['total' => (float) $row['total'], 'free' => 0.0];
+            }
         }
 
-        return $result;
+        return $map;
     }
 
-    // ==================== Helpers ====================
+    // =====================================================================
+    // Helpers — genéricos
+    // =====================================================================
 
-    /**
-     * Contagem de tickets com filtros adicionais
-     */
-    private static function countTickets($DB, array $entityCriteria, array $extraWhere): int
+    private static function userDisplayName(array $row): string
     {
-        $where = array_merge(['is_deleted' => 0], $extraWhere, $entityCriteria);
-
-        $result = $DB->request([
-            'COUNT'  => 'cpt',
-            'FROM'   => 'glpi_tickets',
-            'WHERE'  => $where,
-        ]);
-        $row = $result->current();
-        return (int) ($row['cpt'] ?? 0);
+        $full = trim((string) ($row['firstname'] ?? '') . ' ' . (string) ($row['realname'] ?? ''));
+        return $full !== '' ? $full : trim((string) ($row['name'] ?? ''));
     }
 
+    private static function toTs($value): int
+    {
+        $str = trim((string) $value);
+        if ($str === '' || str_starts_with($str, '0000-00-00')) {
+            return 0;
+        }
+        $ts = strtotime($str);
+        return $ts !== false && $ts > 0 ? $ts : 0;
+    }
 }

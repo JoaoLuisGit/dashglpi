@@ -1,10 +1,16 @@
 /**
- * DashGLPI — Força o link do menu a abrir em nova aba.
- * Arquivo mínimo carregado globalmente pelo plugin.
+ * DashGLPI - Carregado globalmente no GLPI.
+ * Única função: abrir o link do Dashboard em nova aba (delegação de clique,
+ * funciona mesmo com menu renderizado depois do load).
+ * A visibilidade do menu é decidida no servidor (hook.php).
  */
-document.addEventListener('DOMContentLoaded', function () {
-    var links = document.querySelectorAll('a[href*="/plugins/dashglpi/"]');
-    for (var i = 0; i < links.length; i++) {
-        links[i].setAttribute('target', '_blank');
-    }
-});
+(function () {
+    document.addEventListener('click', function (e) {
+        var link = e.target.closest && e.target.closest('a[href*="/plugins/dashglpi/front/"]');
+        if (!link || link.target === '_blank') {
+            return;
+        }
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+    }, true);
+})();

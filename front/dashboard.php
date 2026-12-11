@@ -3,8 +3,8 @@
 /**
  * Plugin DashGLPI - Página principal do Dashboard
  *
- * Página standalone autenticada: exige login GLPI mas renderiza
- * seu próprio layout (sem header/footer do GLPI).
+ * Página standalone autenticada (view). Regra de acesso: PluginDashglpiAccess.
+ * Dados carregados via AJAX por public/js/script.js.
  */
 
 require_once __DIR__ . '/../../../inc/includes.php';
@@ -14,20 +14,32 @@ Session::checkLoginUser();
 
 global $CFG_GLPI;
 
+if (!PluginDashglpiAccess::canView()) {
+    Html::displayRightError();
+    exit;
+}
+
 // Caminho base do plugin para o JS
-$pluginRoot = $CFG_GLPI['root_doc'] . '/plugins/dashglpi';
+$pluginRoot = htmlspecialchars((string)$CFG_GLPI['root_doc'] . '/plugins/dashglpi', ENT_QUOTES, 'UTF-8');
+$centralUrl = htmlspecialchars((string)$CFG_GLPI['root_doc'] . '/front/central.php', ENT_QUOTES, 'UTF-8');
+$assetVer   = PLUGIN_DASHGLPI_VERSION;
 
 // Dados do usuário logado (para o sidebar)
-$currentUser = Session::getLoginUserID();
-$userName    = getUserName($currentUser);
+$currentUser = (int)Session::getLoginUserID();
+$userName    = (string)getUserName($currentUser);
 $userInitials = '';
-if (isset($_SESSION['glpiname'])) {
-    $parts = explode(' ', $userName);
-    $userInitials = mb_strtoupper(mb_substr($parts[0] ?? '', 0, 1) . mb_substr($parts[1] ?? '', 0, 1));
+
+$cleanParts = preg_split('/\s+/u', trim($userName)) ?: [];
+if (!empty($cleanParts)) {
+    $firstInitial = mb_substr($cleanParts[0], 0, 1, 'UTF-8');
+    $secondInitial = isset($cleanParts[1]) ? mb_substr($cleanParts[1], 0, 1, 'UTF-8') : '';
+    $userInitials = mb_strtoupper($firstInitial . $secondInitial, 'UTF-8');
 }
-if (empty($userInitials)) {
+if ($userInitials === '') {
     $userInitials = 'U';
 }
+
+$groupBadge = 'GRUPO TI';
 
 ?>
 <!DOCTYPE html>
@@ -35,15 +47,15 @@ if (empty($userInitials)) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard GLPI Pro</title>
+    <title>Dashboard TI</title>
     <link href="<?php echo $pluginRoot; ?>/vendor/css/bootstrap.min.css" rel="stylesheet">
     <link href="<?php echo $pluginRoot; ?>/vendor/css/fontawesome.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="<?php echo $pluginRoot; ?>/css/style.css">
+    <link rel="stylesheet" href="<?php echo $pluginRoot; ?>/css/style.css?v=<?php echo $assetVer; ?>">
     <script>
         // Passa o root do plugin para o JS
-        const DASHGLPI_ROOT = '<?php echo $pluginRoot; ?>';
+        const DASHGLPI_ROOT = <?php echo json_encode((string)$CFG_GLPI['root_doc'] . '/plugins/dashglpi', JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); ?>;
     </script>
 </head>
 <body>
@@ -60,35 +72,35 @@ if (empty($userInitials)) {
             <div class="sidebar-logo">
                 <i class="fas fa-terminal"></i>
             </div>
-            <div class="sidebar-title">GLPI Pro</div>
+            <div class="sidebar-title">Dashboard TI</div>
             <button class="sidebar-close" onclick="toggleMenu()">
                 <i class="fas fa-chevron-left"></i>
             </button>
         </div>
 
         <nav class="menu-nav">
-            <a href="#" class="menu-link active" onclick="showPage('dashboard', this)">
+            <a href="#" class="menu-link active" data-page="dashboard">
                 <i class="fas fa-th-large"></i>
                 <span>Visão Geral</span>
             </a>
-            <a href="#" class="menu-link" onclick="showPage('sla', this)">
+            <a href="#" class="menu-link" data-page="sla">
                 <i class="fas fa-clock"></i>
                 <span>Monitor SLA</span>
             </a>
-            <a href="#" class="menu-link" onclick="showPage('ranking', this)">
+            <a href="#" class="menu-link" data-page="ranking">
                 <i class="fas fa-trophy"></i>
                 <span>Ranking Técnicos</span>
             </a>
-            <a href="#" class="menu-link" onclick="showPage('tickets', this)">
+            <a href="#" class="menu-link" data-page="tickets">
                 <i class="fas fa-ticket-alt"></i>
                 <span>Chamados</span>
             </a>
-            <a href="#" class="menu-link" onclick="showPage('assets', this)">
+            <a href="#" class="menu-link" data-page="assets">
                 <i class="fas fa-microchip"></i>
                 <span>Ativos (Grid)</span>
             </a>
             <div style="flex: 1;"></div>
-            <a href="<?php echo $CFG_GLPI['root_doc']; ?>/front/central.php" class="menu-link" title="Voltar ao GLPI">
+            <a href="<?php echo $centralUrl; ?>" class="menu-link" title="Voltar ao GLPI">
                 <i class="fas fa-arrow-left"></i>
                 <span>Voltar ao GLPI</span>
             </a>
@@ -96,10 +108,10 @@ if (empty($userInitials)) {
 
         <div class="sidebar-footer">
             <div class="user-profile">
-                <div class="user-avatar"><?php echo htmlspecialchars($userInitials); ?></div>
+                <div class="user-avatar"><?php echo htmlspecialchars($userInitials, ENT_QUOTES, 'UTF-8'); ?></div>
                 <div class="user-info">
-                    <div class="user-name"><?php echo htmlspecialchars($userName); ?></div>
-                    <div class="user-role"><?php echo htmlspecialchars($_SESSION['glpiactiveprofile']['name'] ?? 'Usuário'); ?></div>
+                    <div class="user-name"><?php echo htmlspecialchars($userName, ENT_QUOTES, 'UTF-8'); ?></div>
+                    <div class="user-role"><?php echo htmlspecialchars($groupBadge, ENT_QUOTES, 'UTF-8'); ?></div>
                 </div>
                 <button class="theme-toggle" onclick="toggleTheme()">
                     <i class="fas fa-moon"></i>
@@ -110,18 +122,11 @@ if (empty($userInitials)) {
 
     <div class="notification-panel" id="notificationPanel">
         <div class="notification-header">
-            <h3 class="notification-title">Notificações <span style="padding: 2px 6px; background: var(--warning); color: #000; border-radius: 4px; font-size: 0.6rem; font-weight: 700; vertical-align: middle;">DEMO</span></h3>
+            <h3 class="notification-title">Notificações</h3>
             <button class="notification-clear" onclick="clearNotifications()">Limpar Tudo</button>
         </div>
         <div class="notification-list" id="notificationList">
         </div>
-    </div>
-
-    <div class="edit-mode-indicator" id="editModeIndicator">
-        <i class="fas fa-edit"></i>
-        <span>Modo de Edição Ativo</span>
-        <button class="edit-mode-btn" onclick="saveLayout()">Salvar Layout</button>
-        <button class="edit-mode-btn" onclick="toggleEditMode()">Sair</button>
     </div>
 
     <main class="main-content" id="mainContent">
@@ -144,7 +149,7 @@ if (empty($userInitials)) {
                     </button>
                     <button class="icon-btn" onclick="toggleNotifications()" title="Notificações">
                         <i class="fas fa-bell"></i>
-                        <span class="badge-notification" id="notificationBadge">3</span>
+                        <span class="badge-notification" id="notificationBadge" style="display:none">0</span>
                     </button>
                     <button class="icon-btn" onclick="requestNotificationPermission()" title="Ativar Notificações Desktop">
                         <i class="fas fa-desktop"></i>
@@ -152,6 +157,7 @@ if (empty($userInitials)) {
                 </div>
             </header>
 
+            <!-- Parte Superior (6 cards) -->
             <div class="grid-kpi">
                 <div class="glass-card kpi-card glow-success">
                     <div>
@@ -160,19 +166,19 @@ if (empty($userInitials)) {
                     </div>
                     <div class="kpi-label">Total de Chamados</div>
                 </div>
-                <div class="glass-card kpi-card glow-primary">
-                    <div>
-                        <span class="kpi-icon primary"><i class="fas fa-tasks"></i></span>
-                        <div class="kpi-value" id="top-andamento"><span class="skeleton">00</span></div>
-                    </div>
-                    <div class="kpi-label">Em Andamento</div>
-                </div>
                 <div class="glass-card kpi-card glow-success">
                     <div>
-                        <span class="kpi-icon success"><i class="fas fa-check-circle"></i></span>
-                        <div class="kpi-value" id="top-taxa"><span class="skeleton">00%</span></div>
+                        <span class="kpi-icon success"><i class="fas fa-plus-circle"></i></span>
+                        <div class="kpi-value" id="top-novos"><span class="skeleton">00</span></div>
                     </div>
-                    <div class="kpi-label">Taxa de Conclusão</div>
+                    <div class="kpi-label">Novos / No Prazo</div>
+                </div>
+                <div class="glass-card kpi-card glow-warning">
+                    <div>
+                        <span class="kpi-icon warning"><i class="fas fa-clock"></i></span>
+                        <div class="kpi-value" id="top-sla-warning"><span class="skeleton">00</span></div>
+                    </div>
+                    <div class="kpi-label">Atenção</div>
                 </div>
                 <div class="glass-card kpi-card glow-danger">
                     <div>
@@ -181,12 +187,12 @@ if (empty($userInitials)) {
                     </div>
                     <div class="kpi-label">SLA Vencido</div>
                 </div>
-                <div class="glass-card kpi-card glow-primary">
+                <div class="glass-card kpi-card glow-warning">
                     <div>
-                        <span class="kpi-icon primary"><i class="fas fa-hourglass-half"></i></span>
-                        <div class="kpi-value" id="top-tempo"><span class="skeleton">0h</span></div>
+                        <span class="kpi-icon warning"><i class="fas fa-pause-circle"></i></span>
+                        <div class="kpi-value" id="top-pendentes"><span class="skeleton">00</span></div>
                     </div>
-                    <div class="kpi-label">Tempo Médio</div>
+                    <div class="kpi-label">Aguardando</div>
                 </div>
                 <div class="glass-card kpi-card glow-warning">
                     <div>
@@ -197,27 +203,35 @@ if (empty($userInitials)) {
                 </div>
             </div>
 
-            <div class="grid-detail">
-                <div class="glass-card detail-card glow-success">
+            <!-- Parte Inferior (5 cards) -->
+            <div class="grid-detail" style="grid-template-columns: repeat(5, 1fr);">
+                <div class="glass-card detail-card glow-primary">
                     <div class="detail-card-header">
-                        <span class="kpi-icon success"><i class="fas fa-plus-circle"></i></span>
+                        <span class="kpi-icon primary"><i class="fas fa-tasks"></i></span>
                     </div>
-                    <div class="detail-value" id="bot-abertos">0</div>
-                    <div class="detail-label">Novos Chamados</div>
+                    <div class="detail-value" id="bot-andamento">0</div>
+                    <div class="detail-label">Em Andamento</div>
                 </div>
                 <div class="glass-card detail-card glow-primary">
                     <div class="detail-card-header">
                         <span class="kpi-icon primary"><i class="fas fa-user-check"></i></span>
                     </div>
-                    <div class="detail-value" id="bot-atribuidos">0</div>
+                    <div class="detail-value" id="bot-com-tecnico">0</div>
                     <div class="detail-label">Com Técnico</div>
                 </div>
-                <div class="glass-card detail-card glow-warning">
+                <div class="glass-card detail-card glow-primary">
                     <div class="detail-card-header">
-                        <span class="kpi-icon warning"><i class="fas fa-pause-circle"></i></span>
+                        <span class="kpi-icon primary"><i class="fas fa-hourglass-half"></i></span>
                     </div>
-                    <div class="detail-value" id="bot-pendentes">0</div>
-                    <div class="detail-label">Aguardando</div>
+                    <div class="detail-value" id="top-tempo">0h</div>
+                    <div class="detail-label">Tempo Médio</div>
+                </div>
+                <div class="glass-card detail-card glow-success">
+                    <div class="detail-card-header">
+                        <span class="kpi-icon success"><i class="fas fa-check-circle"></i></span>
+                    </div>
+                    <div class="detail-value" id="top-taxa">00%</div>
+                    <div class="detail-label">Taxa de Conclusão</div>
                 </div>
                 <div class="glass-card detail-card glow-success">
                     <div class="detail-card-header">
@@ -253,7 +267,7 @@ if (empty($userInitials)) {
             <div class="glass-card table-card">
                 <div class="table-header">
                     <h3 class="table-title">Atividade Recente</h3>
-                    <a href="#" class="table-link" onclick="showPage('tickets', document.querySelectorAll('.menu-link')[3])">
+                    <a href="#" class="table-link" data-page="tickets">
                         Ver Todos os Chamados
                     </a>
                 </div>
@@ -280,7 +294,7 @@ if (empty($userInitials)) {
             </div>
         </div>
 
-        <!-- SLA Section -->
+        <!-- SLA Section (4 Colunas Independentes) -->
         <div class="page-section" id="slaSection">
             <header class="page-header">
                 <div class="page-title-wrapper">
@@ -288,36 +302,60 @@ if (empty($userInitials)) {
                     <div class="page-subtitle">
                         <i class="fas fa-stopwatch"></i>
                         <span>Acompanhamento em tempo real</span>
-                        <span style="margin-left: 12px; padding: 2px 8px; background: var(--warning); color: #000; border-radius: 4px; font-size: 0.7rem; font-weight: 700;">DEMONSTRAÇÃO</span>
                     </div>
                 </div>
             </header>
-            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-bottom: 24px;">
-                <div class="glass-card" style="padding: 32px; text-align: center;">
-                    <div style="font-size: 3rem; margin-bottom: 12px;">
-                        <i class="fas fa-exclamation-triangle" style="color: var(--danger);"></i>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; align-items: start;" id="slaColumnsGrid">
+
+                <!-- Coluna 1: Crítico -->
+                <div class="glass-card" id="col-critical" style="padding: 20px; display: flex; flex-direction: column; height: 100%;">
+                    <div style="text-align: center; margin-bottom: 20px;">
+                        <div style="font-size: 2.2rem; margin-bottom: 10px;">
+                            <i class="fas fa-exclamation-triangle" style="color: var(--danger);"></i>
+                        </div>
+                        <div style="font-size: 2rem; font-weight: 800; color: var(--danger); margin-bottom: 4px;" id="slaCritical">0</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Crítico</div>
                     </div>
-                    <div style="font-size: 2.5rem; font-weight: 800; color: var(--danger); margin-bottom: 8px;" id="slaCritical">0</div>
-                    <div style="font-size: 0.85rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Crítico</div>
+                    <div class="sla-widget" id="slaListCritical" style="flex: 1;"></div>
                 </div>
-                <div class="glass-card" style="padding: 32px; text-align: center;">
-                    <div style="font-size: 3rem; margin-bottom: 12px;">
-                        <i class="fas fa-clock" style="color: var(--warning);"></i>
+
+                <!-- Coluna 2: Atenção -->
+                <div class="glass-card" id="col-warning" style="padding: 20px; display: flex; flex-direction: column; height: 100%;">
+                    <div style="text-align: center; margin-bottom: 20px;">
+                        <div style="font-size: 2.2rem; margin-bottom: 10px;">
+                            <i class="fas fa-clock" style="color: var(--warning);"></i>
+                        </div>
+                        <div style="font-size: 2rem; font-weight: 800; color: var(--warning); margin-bottom: 4px;" id="slaWarning">0</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Atenção</div>
                     </div>
-                    <div style="font-size: 2.5rem; font-weight: 800; color: var(--warning); margin-bottom: 8px;" id="slaWarning">0</div>
-                    <div style="font-size: 0.85rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Atenção</div>
+                    <div class="sla-widget" id="slaListWarning" style="flex: 1;"></div>
                 </div>
-                <div class="glass-card" style="padding: 32px; text-align: center;">
-                    <div style="font-size: 3rem; margin-bottom: 12px;">
-                        <i class="fas fa-check-circle" style="color: var(--success);"></i>
+
+                <!-- Coluna 3: No Prazo -->
+                <div class="glass-card" id="col-ok" style="padding: 20px; display: flex; flex-direction: column; height: 100%;">
+                    <div style="text-align: center; margin-bottom: 20px;">
+                        <div style="font-size: 2.2rem; margin-bottom: 10px;">
+                            <i class="fas fa-check-circle" style="color: var(--success);"></i>
+                        </div>
+                        <div style="font-size: 2rem; font-weight: 800; color: var(--success); margin-bottom: 4px;" id="slaOk">0</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">No Prazo</div>
                     </div>
-                    <div style="font-size: 2.5rem; font-weight: 800; color: var(--success); margin-bottom: 8px;" id="slaOk">0</div>
-                    <div style="font-size: 0.85rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">No Prazo</div>
+                    <div class="sla-widget" id="slaListOk" style="flex: 1;"></div>
                 </div>
-            </div>
-            <div class="glass-card">
-                <h3 style="font-size: 1.1rem; font-weight: 700; margin-bottom: 24px; padding: 0 24px;">Chamados Próximos ao Vencimento</h3>
-                <div class="sla-widget" id="slaList" style="padding: 0 24px 24px;"></div>
+
+                <!-- Coluna 4: Aguardando / Pendente -->
+                <div class="glass-card" id="col-pending" style="padding: 20px; display: flex; flex-direction: column; height: 100%;">
+                    <div style="text-align: center; margin-bottom: 20px;">
+                        <div style="font-size: 2.2rem; margin-bottom: 10px;">
+                            <i class="fas fa-pause-circle" style="color: var(--warning);"></i>
+                        </div>
+                        <div style="font-size: 2rem; font-weight: 800; color: var(--warning); margin-bottom: 4px;" id="slaPending">0</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Aguardando</div>
+                    </div>
+                    <div class="sla-widget" id="slaListPending" style="flex: 1;"></div>
+                </div>
+
             </div>
         </div>
 
@@ -351,15 +389,6 @@ if (empty($userInitials)) {
                         <h5 style="color: var(--text-main);">Técnico do Mês</h5>
                         <h2 id="top-tech-name" class="fw-bold mt-2" style="color: var(--text-main);">--</h2>
                         <p style="color: var(--text-sec); font-size: 0.85rem;">Maior pontuação acumulada</p>
-                    </div>
-                    <div class="glass-card">
-                        <h5 class="mb-3" style="color: var(--text-main);">Como pontuar?</h5>
-                        <ul class="list-unstyled" style="color: var(--text-sec); font-size: 0.85rem;">
-                            <li class="mb-2"><i class="fas fa-check me-2" style="color: var(--success);"></i> Chamado Resolvido: +10 pts</li>
-                            <li class="mb-2"><i class="fas fa-clock me-2" style="color: var(--primary);"></i> SLA no Prazo: +5 pts</li>
-                            <li class="mb-2"><i class="fas fa-star me-2" style="color: var(--warning);"></i> Avaliação 5 estrelas: +20 pts</li>
-                            <li><i class="fas fa-times me-2" style="color: var(--danger);"></i> Reabertura: -15 pts</li>
-                        </ul>
                     </div>
                 </div>
             </div>
@@ -432,7 +461,7 @@ if (empty($userInitials)) {
                     </div>
                     <div class="cyber-box">
                         <div class="cyber-label">LOCATION DATA</div>
-                        <div class="cyber-loc-text" id="modal-loc">TI > SERVIDOR</div>
+                        <div class="cyber-loc-text" id="modal-loc">TI &gt; SERVIDOR</div>
                     </div>
                 </div>
                 <div class="cyber-col-right">
@@ -471,6 +500,6 @@ if (empty($userInitials)) {
     </div>
 
     <script src="<?php echo $pluginRoot; ?>/vendor/js/chart.umd.min.js"></script>
-    <script src="<?php echo $pluginRoot; ?>/js/script.js"></script>
+    <script src="<?php echo $pluginRoot; ?>/js/script.js?v=<?php echo $assetVer; ?>"></script>
 </body>
 </html>
